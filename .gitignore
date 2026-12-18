@@ -1,0 +1,4 @@
+/.elan-0c72-build/
+/build/
+*.so
+*.so.*

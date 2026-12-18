@@ -1,0 +1,220 @@
+--- a/libfprint/drivers/elanpress.c
++++ b/libfprint/drivers/elanpress.c
+@@ -1,4 +1,6 @@
+ /*
++ * Modified on 2026-12-18 to support ELAN 04f3:0c72 revision 0161.
++ *
+  * Driver for ELAN press-type (touch) fingerprint sensors
+  * Copyright (C) 2026 Filip Spanne
+  *
+@@ -21,6 +23,7 @@
+ 
+ #include "drivers_api.h"
+ #include "elanpress.h"
++#include "elanpress-acer0c72.h"
+ #include "elanpress-match.h"
+ 
+ static const guint8 cmd_led_on[ELANPRESS_CMD_LEN] = {0x40, 0x31};
+@@ -78,6 +81,12 @@
+ 
+ G_DEFINE_TYPE (FpiDeviceElanPress, fpi_device_elanpress, FP_TYPE_DEVICE);
+ 
++static gboolean
++elanpress_is_acer_0c72 (FpDevice *dev)
++{
++  return fpi_device_get_driver_data (dev) == ELANPRESS_ACER_0C72;
++}
++
+ /* === image processing === */
+ 
+ static unsigned int
+@@ -100,6 +109,14 @@
+ static guint8 *
+ elanpress_process_touch (FpiDeviceElanPress *self)
+ {
++  if (elanpress_is_acer_0c72 (FP_DEVICE (self)))
++    {
++      if (!self->frames)
++        return NULL;
++      return elanpress_acer_process_frame (self->frames->data,
++                                           self->frame_width, self->frame_height);
++    }
++
+   return elanpress_process_frames (self->frames, self->num_frames,
+                                    self->background,
+                                    elanpress_frame_size (self));
+@@ -275,8 +292,11 @@
+     }
+ 
+   frame = g_malloc (elanpress_frame_size (self) * sizeof (short));
+-  elanpress_rotate_frame (transfer->buffer, frame,
+-                          self->frame_width, self->frame_height);
++  if (elanpress_is_acer_0c72 (dev))
++    elanpress_acer_decode_frame (transfer->buffer, frame, elanpress_frame_size (self));
++  else
++    elanpress_rotate_frame (transfer->buffer, frame,
++                            self->frame_width, self->frame_height);
+ 
+   if (fpi_ssm_get_cur_state (transfer->ssm) == CAPTURE_BG_READ)
+     {
+@@ -333,7 +353,10 @@
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+     case CAPTURE_LED_ON:
+-      elanpress_send_cmd (ssm, dev, cmd_led_on);
++      if (elanpress_is_acer_0c72 (dev))
++        fpi_ssm_next_state (ssm);
++      else
++        elanpress_send_cmd (ssm, dev, cmd_led_on);
+       break;
+ 
+     case CAPTURE_BG_REQUEST:
+@@ -472,8 +495,13 @@
+ static void
+ elanpress_send_stop (FpDevice *dev)
+ {
+-  g_autoptr(FpiUsbTransfer) transfer = fpi_usb_transfer_new (dev);
++  g_autoptr(FpiUsbTransfer) transfer = NULL;
+   g_autoptr(GError) error = NULL;
++
++  if (elanpress_is_acer_0c72 (dev))
++    return;
++
++  transfer = fpi_usb_transfer_new (dev);
+ 
+   fpi_usb_transfer_fill_bulk_full (transfer, ELANPRESS_EP_CMD_OUT,
+                                    (guint8 *) cmd_stop, ELANPRESS_CMD_LEN,
+@@ -886,7 +914,17 @@
+ elanpress_open (FpDevice *dev)
+ {
+   FpiDeviceElanPress *self = FPI_DEVICE_ELANPRESS (dev);
++  GUsbDevice *usb = fpi_device_get_usb_device (dev);
++  gboolean acer = elanpress_is_acer_0c72 (dev);
+   GError *error = NULL;
++
++  if (acer && g_usb_device_get_release (usb) != 0x0161)
++    {
++      fpi_device_open_complete (dev,
++                                fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                          "Untested ELAN 0c72 device revision"));
++      return;
++    }
+ 
+   /* a finger already on the sensor when the device is opened is the press
+    * the user meant for it, so it is imaged rather than waited out */
+@@ -896,6 +934,15 @@
+                                      0, 0, &error))
+     {
+       fpi_device_open_complete (dev, error);
++      return;
++    }
++
++  if (acer)
++    {
++      /* Confirmed by the 0c72 revision 0161 register queries and a 15600-byte frame. */
++      self->frame_width = 52;
++      self->frame_height = 150;
++      fpi_device_open_complete (dev, NULL);
+       return;
+     }
+ 
+--- a/libfprint/drivers/elanpress.h
++++ b/libfprint/drivers/elanpress.h
+@@ -1,4 +1,6 @@
+ /*
++ * Modified on 2026-12-18 to support ELAN 04f3:0c72 revision 0161.
++ *
+  * Driver for ELAN press-type (touch) fingerprint sensors
+  * Copyright (C) 2026 Filip Spanne
+  *
+@@ -29,6 +31,7 @@
+ #include "fpi-usb-transfer.h"
+ 
+ #define ELANPRESS_VEND_ID 0x04f3
++#define ELANPRESS_ACER_0C72 1
+ 
+ #define ELANPRESS_EP_CMD_OUT (0x1 | FPI_USB_ENDPOINT_OUT)
+ #define ELANPRESS_EP_CMD_IN (0x3 | FPI_USB_ENDPOINT_IN)
+@@ -121,5 +124,6 @@
+   {.vid = ELANPRESS_VEND_ID, .pid = 0x0c4f, }, /* 04f3:0c4f Acer Aspire A515-45 */
+   {.vid = ELANPRESS_VEND_ID, .pid = 0x0c63, }, /* 04f3:0c63 */
+   {.vid = ELANPRESS_VEND_ID, .pid = 0x0c4d, }, /* 04f3:0c4d Lenovo IdeaPad 5 14ITL05 */
++  {.vid = ELANPRESS_VEND_ID, .pid = 0x0c72, .driver_data = ELANPRESS_ACER_0C72, },
+   {.vid = 0, .pid = 0, },
+ };
+--- /dev/null
++++ b/libfprint/drivers/elanpress-acer0c72.h
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Added on 2026-12-18 for ELAN 04f3:0c72 revision 0161. */
++#pragma once
++
++#include <glib.h>
++#include <stdlib.h>
++#include <string.h>
++
++static inline void
++elanpress_acer_decode_frame (const guint8 *raw, guint16 *frame, guint size)
++{
++  for (guint i = 0; i < size; i++)
++    frame[i] = raw[2 * i] | ((guint16) raw[2 * i + 1] << 8);
++}
++
++static inline gint
++elanpress_acer_compare_double (const void *first, const void *second)
++{
++  gdouble a = *(const gdouble *) first;
++  gdouble b = *(const gdouble *) second;
++  return (a > b) - (a < b);
++}
++
++static inline gdouble
++elanpress_acer_percentile (const gdouble *sorted, guint size, gdouble fraction)
++{
++  gdouble position = (size - 1) * fraction;
++  guint first = (guint) position;
++  guint second = MIN (first + 1, size - 1);
++  return sorted[first] + (sorted[second] - sorted[first]) * (position - first);
++}
++
++/* Keep the row layout and normalization measured on the 04f3:0c72. */
++static inline guint8 *
++elanpress_acer_process_frame (const guint16 *frame, guint width, guint height)
++{
++  guint size = width * height;
++  g_autofree gdouble *horizontal = g_new (gdouble, size);
++  g_autofree gdouble *vertical = g_new (gdouble, size);
++  g_autofree gdouble *sorted = g_new (gdouble, size);
++
++  for (guint y = 0; y < height; y++)
++    for (guint x = 0; x < width; x++)
++      {
++        guint left = x > 0 ? x - 1 : 0;
++        guint right = MIN (x + 1, width - 1);
++        guint row = y * width;
++        horizontal[row + x] = (frame[row + left] + 2 * frame[row + x] + frame[row + right]) / 4.0;
++      }
++
++  for (guint y = 0; y < height; y++)
++    for (guint x = 0; x < width; x++)
++      {
++        guint above = y > 0 ? y - 1 : 0;
++        guint below = MIN (y + 1, height - 1);
++        vertical[y * width + x] = (horizontal[above * width + x] +
++                                   2 * horizontal[y * width + x] +
++                                   horizontal[below * width + x]) / 4.0;
++      }
++
++  memcpy (sorted, vertical, size * sizeof (*sorted));
++  qsort (sorted, size, sizeof (*sorted), elanpress_acer_compare_double);
++  gdouble low = elanpress_acer_percentile (sorted, size, 0.01);
++  gdouble high = elanpress_acer_percentile (sorted, size, 0.99);
++  if (high <= low)
++    return NULL;
++
++  gdouble scale = 255.0 / (high - low);
++  guint8 *image = g_new (guint8, size);
++  for (guint i = 0; i < size; i++)
++    image[i] = (guint8) CLAMP ((vertical[i] - low) * scale, 0.0, 255.0);
++  return image;
++}
